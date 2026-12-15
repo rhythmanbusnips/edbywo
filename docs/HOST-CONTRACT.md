@@ -1,0 +1,301 @@
+# HOST-CONTRACT — 宿主契约与真机教训
+
+> 这份是**宿主怎么工作**的知识，不是计划；旧路线图已清理，当前路线见 [ROADMAP.md](./ROADMAP.md)。
+> 与 [LESSONS.md](./LESSONS.md) 的分工：LESSONS 是「我们该守的工程原则」，本文件是「宿主实际长什么样」。
+>
+> 适用宿主记录：`@deepseek-ai/dsh-desktop-runtime` **0.2.1-rc.x / 0.2.2-rc.x 与 0.3.0-rc.1 / rc.2 / rc.3** 已有审计；**0.3.0-rc.4** 的 CUA 真机结论见「v0.4.1 CUA 真机结论（2026-12-21）」，安装面观察见 2026-12-20 记录。
+> **rc.5 审计结论（2026-11-19）**：无破坏性变更——`defineTool` 实现逐字一致、`inject` 契约（tools/webServer/llm）与四个客户端插槽（sidebar.panellist / main.keyed / conversation.input.dock / settings.section）语义不变、`__ModuleLoader__.load` 加载形态不变、WebRoute 形状不变（`{kind:'exact'|'prefix', path, handler}`）。hostProtocolVersion 仍为 4。
+> **0.3.0-rc.1 审计结论（2026-12-13）**：见下方「0.3.0-rc.1 审计」一节。核心两条：`engines.dsh` 必须放宽到接受 0.3 预发布；`ctx.tools.schemas()` 已移除，改用 `getAll()`。
+> **0.3.0-rc.3 审计结论（2026-12-17）**：见下方「0.3.0-rc.3 审计」与「工具权限策略边界」。dsh-bot 0.3.15 在 rc.3 上加载、注册和自检正常；无阻断性接口变更。两项使用面变化：Chat 只保留网页工具；CUA 默认开启。另有一处**必须同版修复的策略边界**：Routine 的显式 `tool` 步骤没有经过 `allowedTools` / `toolPolicyDenyReason`。
+> **rc.5 新增可用能力**：`ctx.layout.selectPanel(panelId)`（SERVICE_API 正式契约；需在 `inject` 声明 `'layout'`）——dock 快捷条的「管理中心」按钮用它直达主面板，旧宿主缺失时 try/catch 降级。
+> **每个宿主版本升级后，按 RELEASES.md 的 A1 回归一次。**
+
+## 0.3.0-rc.4 安装面观察（2026-12-20，只读）
+
+- 工作面安装包 `@deepseek-ai/dsh/package.json` version = **0.3.0-rc.4**；运行元数据 .plugin-loaded 显示插件 v0.4.0 / 25 工具 / llmReady=true（这是加载状态，不等于完整业务回归）。本轮文档/调研未升级或替换宿主。
+- 安装目录 @deepseek-ai/ 下存在与后续 CUA 相关的公开包：**dsh-cua、dsh-cua-windows、dsh-computer-use、dsh-user-questions、dsh-subagent、dsh-tool-subagent、dsh-api-session-controller、dsh-agent** 等。
+- 读取安装包 README 的事实（未修改宿主）：
+  - **dsh-cua**：标准/创造/极简等普通 Agent preset 默认得到的是 **cua_run_code**（自动给 cua 对象）；原始 cua 取决于 preset；agentPreset:false 才全局注册原始 cua。应用访问/系统输入授权由宿主 User Questions 固定卡管理；带 UI 配置支持倒计时（approvalTimeoutMs 默认 30000ms），拒绝/超时/取消不重试不重放输入；会话许可按对话+应用身份持久化。委派子 Agent 沿用根会话许可，根未批准某应用时会 APP_APPROVAL_UNAVAILABLE 并需根会话请求。截图需附件服务/模型支持图像，否则 MODEL_DOES_NOT_SUPPORT_IMAGES。
+  - **dsh-computer-use**：只注册提供方选择，不协调并发 Session；共享桌面需要调用方协调。即 dsh-bot 想真做 CUA，必须自己实现跨 Bot/跨实例桌面锁与停止/释放。
+- 对 dsh-bot 的含义：v0.4.0 的根 getAll 可见性探测与「仅 raw cua、忽略 cua_run_code」口径在 rc.4 可能直接把真实可用通道排除。v0.4.1 先 Host Spike 选择宿主公开的可见受管会话方案，再改用户文案/状态/停止/脱敏；详见 [PLAN-v0.4.1.md](./PLAN-v0.4.1.md) §4。rc.3 审计以下内容保留为历史事实，不覆盖 rc.4 新差异。
+
+## 0.3.0-rc.1 审计（2026-12-13）
+
+- **版本门禁**：dsh-bot 0.3.14 的 `engines.dsh` 是 `>=0.2.0-0 <0.3.0-0`，宿主 0.3.0-rc.1 直接判 `incompatible-version`（bundle `error.incompatible[0].runtimeVersion = 0.3.0-rc.1`，`rows: []`）。这是「装上但完全不可用」的直接原因。
+- **工具清单**：`ToolsService` 公开面为 `register / include / get / getAll / setRoot / execute`，**`schemas()` 已删除**。`createToolInvoker().list()` 与 `listToolNames()` 必须支持 `getAll()`，否则工具清单静默为空，Bot 退化成「只能说不能做」。
+- **不变**：`defineTool` 仍导出；`ToolDefinition.output.{schema,render}`、`execute(args, exec)`、`ctx.tools.execute({ calls, signal })` 与 `ToolBatchResult{ results:[{callId,result}] }` 形状不变；`ctx.llm.stream` 的 `GenerateOptions` / `StreamChunk` 不变；`ctx.webServer.register({kind,path,handler})` 未变；四个客户端插槽名与 `__ModuleLoader__.load({id,factory})` 未变。
+- **客户端**：0.3 跑 React 19。dsh-bot 客户端只用 hooks / `createElement` / `createPortal`，无已移除 API；仍需真机确认面板无 React 警告。
+- **待观察**：0.3 的 `WebRoute.auth` 默认「必须已认证」，dsh-bot 路由未显式声明 auth；若面板 API 出现 401/403 再补声明。
+
+## v0.4.1 CUA 真机结论（2026-12-21）
+
+**实测环境**：DSH `0.3.0-rc.4` 桌面端（Windows）+ dsh-bot `0.4.1`（实验性手动 CUA）。
+
+### 走的链路
+
+- 插件通过公开 `ctx.agentPresets.register()` 注册专用 preset `dsh-bot-cua-v1`，其中 native root 只 `allow: ['cua_run_code']`；
+- `ctx.sessionController.create({ cwd, agentPreset: 'dsh-bot-cua-v1' })` 创建**会话列表可见**的普通 root Session；
+- Client 打开该会话并回报 ready 后，Host 才 `prompt`；应用 / 系统输入授权卡由宿主会话里的 userQuestions 呈现；
+- 运行结果用 `sessionController.wait()` 观察；停止走 `sessionController.cancel` + `agents.get(sessionId).cancel({ keepInbox: false })`。
+
+### 真机结果
+
+- 2026-12-21 14:06，用户在宿主的应用授权卡点「允许」后，Bot 通过 CUA 读取 Windows 设置窗口标题与界面摘要并正常结束；
+- RunRecord `run_43589372`：`status=success`、`cua.status=completed`、`redacted=true`，费用估算 exact ≈ ¥0.04221792；
+- DSH 的 `cua_permissions_*.json` 在同一次运行中更新，证明 fresh 应用授权真实落盘；桌面锁已释放。
+
+### 之前「点允许后 DSH 卡死」的真正根因
+
+不是宿主 `getApp` / 权限库 bug，也不是 UWP/Notepad 特例。dsh-bot 的协调器在 `sessionController.wait()` 返回 `input-required` 时立即 `continue`，形成每秒成千上万次的重试，饿死宿主事件循环，导致授权点击、权限落盘和 native 调用都无法推进。修复：`input-required` 后 750ms 可中止退避；新增回归测试（220ms 内 `wait()` 调用不超过 2 次）。
+
+### 边界（未验证项）
+
+- 真机只完成一次**只读**操作；键鼠写入、真实拒绝、授权超时、停止后 held inputs 释放尚未全部真机复测（自动化状态机测试覆盖允许 / 停止 / 未完成 / 超时 / 未开启路径）；
+- `cua_run_code` 的 Node runtime 受 OS 沙箱约束，不是独立强安全沙箱；工具白名单只限制模型可见工具；
+- 仅用户在场手动；不做定时 / 无人值守 / 多 Bot 并行；工作区快照不能回滚桌面操作；
+- 宿主更旧版本应显示不可用，不退回 agentless 调用或伪造授权。
+
+## 0.3.0-rc.3 审计（2026-12-17）
+
+**实测基线**：DSH `0.3.0-rc.3` 桌面端（Windows）；dsh-bot `0.3.15`（本地 `link:D:\dsh-working\dsh-bot`，bundle 与插件行均 active）；Node `v24.22.3`。
+
+### 版本与加载
+
+- **版本门禁通过**：dsh-bot 的 `engines.dsh = >=0.2.0-0 <0.4.0-0`、`peerDependencies.@deepseek-ai/dsh-tools = >=0.2.0-0 <0.4.0-0` 都接受 rc.3；`@deepseek-ai/cordis: ^4.0.5` 接受 rc.3 随附的 Cordis `4.2.1`。bundle 状态为 enabled + active，没有 `incompatible-version`。
+- **真机四层自检**：2026-12-17 18:27（Asia/Singapore）调用 `bot_doctor` 返回「四层都正常」：宿主注册 25/25 工具、`llmReady=true`、路由 32、加载于 2026-12-17 17:27:51；客户端面板最近上报 `ok`（版本 0.3.15）；没有崩溃记录；模型层可用 provider 已列出。
+- **工具清单探针**：`~/.dsh/bot/.plugin-loaded.json` 中 `hostTools.probeMethod = "getAll"`、`hostTools.count = 10`（插件加载时作用域内样本，非宿主工具总数）、`registeredCount = 25`、`registerErrors = []`、`apiRoutes = 32`。证明 v0.3.15 的 `getAll()` 双路径在 rc.3 上真实生效。
+- **验证范围**：以上覆盖加载、注册、客户端上报和只读诊断；**没有**在本次审计中触发一整轮模型驱动的 Bot 任务，也没有执行真实 CUA 操作。不能把本节的结论扩大成「所有业务路径已经端到端验收」。
+
+### 接口变化与影响面
+
+- rc.3 相对 rc.2 共 98 个提交。按发布分支源码树核对，功能改动集中在 CUA、内置 Chat 预设、`working-directory-context`、`user-questions` 期限与相关客户端；dsh-bot 实际使用的 `dsh-tools`（`register / get / getAll / execute`）、`dsh-llm`、`webServer.register` 及 `sidebar.panellist / main / conversation.input.dock / settings.section` 没有需要迁移的功能性变更。
+- dsh-bot 0.3.15 源码及构建产物均未引用 `userQuestions`、`cua`、`cua_run_code` 或 `preset-chat`；`user-questions` 的阻塞期限改造不触及它当前的调用路径。dsh-bot 也不调用 CUA——所以「能加载」不等于「已支持 CUA」。
+- **内置 Chat 模式只允许 `web_search` / `web_fetch`**：在 Chat 会话里调用 `bot_*`、`routine_*`、`http_get` 会得到 `UNKNOWN_TOOL`。这是预设范围收窄，不是插件被禁用；需要模型操作 Bot 时用 Standard 模式。dsh-bot 自己的调度器和内部执行器直接走 `ctx.llm` / `ctx.tools`，不经过 Chat 预设。
+- **CUA 默认开启（Web / Desktop，rc.3），但 dsh-bot 不能直接调用**：未显式写 `ui-cua.enabled` 的配置会加载原生 provider、`computer-use` skill 与 `cua` / `cua_run_code`。CUA 应用授权、系统输入授权与首次使用说明由宿主管理；有 `ui-cua` Client 时 `approvalTimeoutMs` 默认 30000（超时返回 `APP_ACCESS_TIMED_OUT` / `SYSTEM_INPUT_APPROVAL_TIMED_OUT`，不缓存拒绝，不自动重放输入）；**没有 `ui-cua` 时超时是 `undefined`，可能无限等待**。
+- **CUA 只注册在 Agent 作用域**：rc.3 的 `@deepseek-ai/dsh-cua` `agentPreset` 默认 `'ptc'`，`tool-registration.ts:116-139` 对匹配 preset 的 Agent 注册原始 `cua`，对其他 Agent（标准 / 创造 / 极简 / 无 preset）提供专属 `cua_run_code`，`agentPreset:false` 才全局注册 `cua`；根 `ctx.tools.getAll()` / `get()` 看不到 per-Agent 工具。`dsh-tools/src/index.ts:556-575` 的 `execute(input)` 按 `input.agent` 选 root；`dsh-cua/src/index.ts:116-118` 要求 `execution.agent`，缺失即 `ToolContextUnavailableError`。当前 `llm/bridge.ts` 只传 `calls + signal`，且 `bot_run` 不是 DSH Agent turn，没有宿主授权卡的回答通道。**因此 D2 要以宿主托管 Agent/Session 桥为 Gate 0；不能把 `getAll()` 或现有无 Agent 调用来当作 CUA 支持。**
+
+## 背景
+
+用户需求「每过 4 小时报告一次服务状态」（Uptime Kuma）。从「Bot 无工具」到「端到端出报告」共修四层，每层都过了单测但只有真机能暴露下一层。
+
+**核心教训：模拟环境测不出宿主契约。330 个单测全绿时，下面这些问题全部存在。**
+
+## 七条契约
+
+### 1. 工具挂载：插件作用域的门面不给可调用对象
+
+宿主给插件的 `sandboxTools` 只暴露注册/查询方法，**故意不提供可调用对象**（防绕过 `ToolRuntime` 策略管线，源码注释明说）。
+0.2.2 及更早是 `register / schemas / get`；**0.3.0-rc.1 起 `schemas()` 被删除，只剩 `register / get / getAll`**（见 §8）。
+
+→ Bot 可用的工具 = **插件自注册进全局注册表**的工具。这也是当初新增通用只读工具 `http_get` 的原因（防 SSRF、超时、20k 截断、`pick` 路径提取，并登记副作用表 `http_get: 'none'`）。
+
+→ 宿主 schema 校验要求对象参数显式写 `additionalProperties: true/false`，裸写会被拒。
+
+### 2. 调用签名：0.2.1 单对象、0.2.2 批量（会变！）
+
+```ts
+// 0.2.1-rc.x：单次执行
+execute({ name, arguments, signal })                  // ✅
+execute(name, args, opts)                             // ❌ 位置参数
+
+// 0.2.2-rc.x 起：整批执行
+execute({
+  calls: [{ type: 'tool-call', id, name, arguments }], // arguments 是 JSON 字符串
+  signal,
+})                                                    // → { results: [{ callId, result }] }
+```
+
+三条必须记住的点：
+
+- `arguments` 在批量形态里是**字符串**（模型原样的 JSON），不是对象；传对象会在入参校验处被拒。
+- 返回是 `ToolBatchResult`，真实结果在 `results[0].result`；`value` / `content` 在这一层之下。
+- `signal` 依旧必填（`createExecution` 无条件读 `exec.signal.aborted`）。
+- **0.3.0-rc.1 至 rc.3 沿用批量签名**（`ToolBatchInput{ calls, signal }` → `ToolBatchResult{ results:[{callId,result}] }`），这一节无需改动。
+
+→ 桥接层 `call()` 采用「批量优先、单次回退」：先试 `execute({ calls, signal })`，仅当抛出入参校验类错误时回退 `execute({ name, arguments, signal })`。**业务错误必须原样抛出，不能被回退掩盖。**
+### 3. `signal` 必填
+
+`createExecution` 无条件读 `exec.signal.aborted`，不传直接 `TypeError: reading 'aborted'`。没有 signal 时必须给 `new AbortController().signal`。
+
+### 4. 多轮回喂：三段式历史会让 thinking 模型返回空
+
+文本协议第二轮若按 `[user 任务][assistant 调用文本][user 结果]` 回喂，deepseek-account（thinking 模型）**稳定返回空完成（无 usage）**。
+
+→ 已改为**合并单条 user 消息**（任务 + 工具结果一起回喂）：信息无损（assistant 的 tool 块本是可再生提示）且省 token。
+
+→ **每个新 provider 接入必须跑完整两轮验证**，只测第一轮会漏。
+
+### 5. 模型绑定会被宿主重启重置
+
+重启后 Bot 模型可能被重置为 profile 默认（如 zcode），而 Bot 桥未必有该 provider 适配器 → 必败一轮（"no adapter registered for provider"）。
+
+→ `resolveRunnableModel` 运行时兜底：运行前校验 provider 可用性，不可用则切到插件默认并在运行记录写明兜底原因；**不写回 identity**（用户显式绑定优先于自动猜测）。
+
+### 6. 模型行为治理靠提示词 + 数据压缩
+
+大响应截断会让模型自作主张去抓 badge SVG 补数据（8 轮循环烧完上限）。
+
+→ 双管齐下：`pick` 把 49KB 压到 527 字符（治本）+ systemPromptExtra 写死「恰好 2 次调用、禁止抓 badge」（治标）。
+
+→ **给长输出接口配 `pick` 比调大截断阈值正确。**
+
+### 7. 包名即身份
+
+改 `package.json` 的 `name` 会打断 client graph 对账 → 面板整体消失（10-25 事故，详见 LESSONS #20）。
+
+→ 改包名必须同步：`cordis.patch.yml` 的 `name`（模块 import 用）、client graph 的注册标识、市场条目。0.3.3 的挂载缺陷就是这条没同步导致的。
+
+### 7.5 Client 座位：侧边栏入口与主面板（0.2.2-rc.x 起；0.3.0-rc.1 同）
+
+- 侧边栏入口：`ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name:'sidebar.panellist', id, order, label }, IconComponent))`；
+  图标组件只画字形，点行由侧边栏触发 `ctx.layout.selectPanel(id)`。
+- 主面板：`ctx.slots.inject('main', () => ctx.slots.register({ name:'main', key:id }, PageComponent))`，
+  `key` 必须与侧边栏的 `id` 一致；页面自己负责取数与滚动（外层不给滚动容器）。
+- 两者都用 disposer 控制启停，切换不需要重启。
+
+### 8. 工具注册表重构（0.2.3-alpha.2 起，0.3.0-rc.1 定型）
+
+0.2.3-alpha.2 把 native / PTC 执行器改为**根工具注册表**（`dsh-tool-registry-native` / `-ptc`）：`setExecutor()`、`resolve()`、`register(tool, { when })`、`executable()`、`definitions()`、`schemas()` 全部移除。
+
+→ 插件侧只要仍用 `ctx.tools.register(defineTool({ ... }))` 就不受影响；**不要再读 `ctx.tools.schemas()`**，查询工具用 `ctx.tools.getAll()`（返回 `ToolDefinition[]`，含 name/description/parameters），单条用 `get(name)`。
+→ 仍然**不要假设工具在每一步都可见**——提示词与调用要能容忍「本步没被准入」。
+
+### 9. engines 与预发布版本
+
+宿主判定兼容性用 `semver.satisfies(runtime, range, { includePrerelease: true })`（`dsh-app-boot` 的 `evaluatePluginCompatibility`）。普通 semver **不会**把 `0.2.2-rc.1` 算进 `>=0.2.1-rc.1 <0.3.0-0`；同理，`0.3.0-rc.1` 不满足 `>=0.2.0-0 <0.3.0-0`。
+
+→ 0.3.15 起 `engines.dsh` 写 `>=0.2.0-0 <0.4.0-0`：一次覆盖 0.2.x 的 alpha/rc 与 0.3.0-rc.1 至 rc.3，同时仍挡住 0.4。
+→ 上界必须用 `<0.4.0-0`；写 `<0.3.0-0` 会把 0.3 的 pre-release 全挡掉（`-0` 小于 `-rc.1`）。只写 `>=0.2.x-rc.1` 会在 npm/pnpm 的严格 engine 校验下失效。
+
+### 10. 设计令牌与页面安全区（0.2.2 既有，0.3.8 才用全）
+
+官方设置页的卡片不是「自己画的圆角块」，而是宿主令牌：
+
+```css
+border: .5px solid var(--dsw-alias-settings-card-stroke);
+background: var(--dsw-alias-settings-card-fill);
+border-radius: var(--dsw-radius-lg);
+```
+
+同源插件（`dsh-codearts@1.4.1`）即用这套。0.3.8 起本插件的主页面/详情页也切到它，
+并补用 `--dsw-alias-button-primary-fill/hover`、`label-primary-foreground`、
+`switch-thumb`、`brand-text`、`border-l3`、`label-dimmed`。
+
+**页面安全区**：主面板顶部要加 `--dsh-frame-top-clearance`（运行时注入，必须带 `0px` 兜底）：
+
+```css
+padding: calc(28px + var(--dsh-frame-top-clearance, 0px)) clamp(16px, 2vw, 24px) 48px;
+```
+
+没吃这个变量，标题会和窗口顶栏贴在一起；但它只影响观感，不会崩。
+
+**滚动归属**：`main` 座位的外层不给滚动容器，页面自己负责。单页视图用 `overflow-y:auto`；
+双栏详情页则要让页面本身 `overflow:hidden`，两个子栏各自 `overflow-y:auto` + `min-height:0`，
+否则会出现「左栏跟着整页滚走」或「内容撑开不滚」。
+
+## 11. 工具权限策略边界（0.3.0-rc.3，2026-12-17）
+
+**这是 dsh-bot 自己的边界，不是 rc.3 新造的 bug；rc.3 默认开启 CUA 后风险变高。**
+
+### 两条工具路径
+
+1. **模型工具循环**：`selectToolSchemas()` 先按 `toolPolicyDenyReason(bot, name)` 过滤，`dispatchToolUse()` 再判一次同样策略，然后才进 dry-run 与 `ctx.tools.call()`（`src/routine/runner.ts:1343-1358`、`1367-1406`）。
+2. **Routine 显式 `tool` 步骤**：`execStep()` 只检查 dry-run 拦截与工具是否存在，然后直接 `ctx.tools.call()`；**没有调用 `toolPolicyDenyReason()`，也没有读取 `allowedTools`**（`src/routine/runner.ts:758-793`）。
+
+### 当前语义
+
+- `allowedTools` 未配置：只读 / 本地写工具可用；`bot_*` 与 `routine_*` 自管理工具默认拒绝；未登记副作用或 `external` 工具默认拒绝。
+- `allowedTools` 已配置：只允许精确匹配或 `前缀*` 通配的条目；显式列入的工具可以越过自管理 / 外部副作用默认拒绝。
+- `allowedTools` 表达「Bot 可以用哪些」，**不等于**「工具有没有副作用」；dry-run 继续由 `TOOL_SIDE_EFFECTS` / `sideEffectOf()` 单独决定。
+- 因模型路径先经过策略门，Bot 在普通任务中不会自动获得未授权的 CUA；但 Routine 的显式工具步骤可以绕过 `allowedTools`，调用**根作用域可见的**宿主工具。真实执行（`dryRun=false`）时，只要该工具在根作用域可见，步骤就能到达宿主。rc.3 的 CUA 只在 Agent 作用域，当前 agentless Bot 看不到它，**不能把 CUA 当成「已证实的 Routine 绕过对象」**；D2 引入托管 Agent 后，CUA 会出现在同一工具路径，必须先有 D1。宿主自己的 CUA 应用授权 / 系统输入授权走 `userQuestions`，是**第二道门**，不能替代 Bot 自己的第一道门。
+- 未登记的 CUA 工具目前按 `external` 兜底，所以 dry-run 会拦。**不要把「dry-run 能拦」误当成「真实执行有白名单」**。
+
+### v0.4.0 D1 要达到的契约
+
+- Routine 显式工具步骤与模型工具循环必须调用**同一个**权限判定。deny 时不得调用宿主工具；记录可审计的 blocked / error 原因。
+- 真跑时策略拒绝应使该步骤失败（未标 `optional` 则中止本轮），使用稳定错误码 `TOOL_NOT_ALLOWED`，并把它加入 runner 的 `NON_RETRYABLE`（否则 onError.retry 会重复尝试注定被拒的步骤）；dry-run 仍记录 blocked 与明确的 policyBlocked 步骤结果。模型路径继续把拒绝返回给模型，由模型调整。
+- CUA 工具固定 `external`，禁止被 `toolSideEffects` 用户配置降级为 `none` / `local`；Bot 级 CUA 授权默认关闭，导入配方永不携带开启状态。
+- **v0.4 CUA v1 仅手动真实运行 + 原始 `cua`**：要求 `allowComputerUse=true` 且 `allowedTools` 为显式数组、精确包含 `cua`（未配置或仅 `cua*` 不足以授权）；`cua_run_code` 与定时 / 自动触发 CUA 不在本版。只有用户可见的宿主托管 Agent/Session 才能承载授权卡；不能通过 `agentPreset:false` 全局放宽或私有服务绕路。
+- CUA 只能经匹配 preset 的 Agent 作用域调用（`ctx.tools.execute` 必须带该 Agent）；根 `getAll()` 不算能力探测，不能以 `agentPreset: false` 全局放宽绕过。Bot run 当前没有 per-run AbortController，D2 必须先补可取消运行，不能给 CUA 永不中止的 signal。
+- 宿主 CUA 的拒绝 / 过期 / 无授权不得自动重试；`APP_ACCESS_DENIED`、`APP_ACCESS_TIMED_OUT`、`SYSTEM_INPUT_APPROVAL_TIMED_OUT`、`APP_APPROVAL_UNAVAILABLE`、`MODEL_DOES_NOT_SUPPORT_IMAGES` 等要转成可读的下一步。
+- CUA 操作发生在 dsh-bot 工作区之外，**工作区快照不能回滚它**；UI / 运行记录必须明确这一点。
+- dsh-bot 当前把工具结果统一转成文本再回喂（`dispatchToolUse` 的 `JSON.stringify` 与 `role:'tool'` 的纯 text 块，`src/routine/runner.ts:1094-1105`、`1397-1406`）。CUA 截图是宿主图片 / 附件块，D2 必须先验证并适配多模态回传；不能把 base64 当普通文本塞给模型或落盘。**审计默认只记 `cua` 方法 / 应用 / 耗时 / 结果码；输入 / 粘贴文本可能含密钥，不进入普通运行记录。**
+
+D1/D2 的原始施工计划随 v0.4.0 发布已从 worktree 清理（历史见 git）；后续改造与验收见 [PLAN-v0.4.1.md](./PLAN-v0.4.1.md)。
+
+### 实现状态（2026-12-17，v0.4.0）
+
+- **D1 已实现**：`execStep()` 的 tool 分支先查工具存在性，再过 `toolPolicyDenyReason()`（再 dry-run），真实执行拒绝返回 `TOOL_NOT_ALLOWED` 并加入 `NON_RETRYABLE`；`types.ts:48` 注释已改正。测试覆盖「未授权 → 宿主 0 调用」「CUA 默认拒绝」「定时 CUA 拒绝」「重试不重复尝试」。
+- **D2 只实现了策略与 UI（v0.4.0，2026-12-19 已发布）**：`allowComputerUse` 默认 false；必须 `allowedTools` 精确含 `cua`；CUA 固定 external；仅手动真实运行（`cuaTriggerDeny`）；导入配方剥离 CUA；面板有 CUA 状态卡与设置段。**宿主受管会话/审批链路未接通，用户实际不能使用电脑操作；UI 的 Gate 0 A/B/C 被用户反馈看不懂。这是 v0.4.1 的 P0，不可把 v0.4.0 记成 CUA 可用。**
+- **2026-12-20 更新**：安装面已升至 rc.4（见顶部观察）；v0.4.1 按公开 API 的可见受管会话实现，已完成一次真机只读成功并去掉用户面 Gate 0 术语。**CUA 仍是实验性手动能力**，写操作/拒绝/超时/停止真机矩阵未全部复测，不能宣称完整可用。
+
+## 原生工具调用的消息契约（issue #8，2026-12-09）
+
+> 结论先行：**只把 `tools` 传进 `ctx.llm.stream` 是不够的。** 第二轮的 assistant/tool 历史
+> 必须符合宿主的 durable message 形状，否则适配器会在读 `source.replayState` 时直接抛错，
+> 或者把工具调用降级成纯文本历史。
+>
+> 权威定义在 `vendor/dsh-llm/lib/types/message.js` 与 `typert.host.js`。
+
+### 传 schema
+
+```ts
+await ctx.llm.stream({
+  provider, model, system, messages,
+  tools: [{ name, description, parameters }], // description / parameters 必填
+})
+```
+
+`parameters` 必须是对象；缺失时给 `{ type: 'object', properties: {}, additionalProperties: false }`。
+
+### assistant 消息
+
+```ts
+{
+  role: 'assistant',
+  content: [
+    { type: 'text', text: '我先查一下' },            // 可选
+    { type: 'tool-call', id, name, arguments: '{"path":"a.txt"}' }, // arguments 是 JSON 字符串
+  ],
+  source: { kind: 'model', provider, model },        // ⚠️ 必须有
+}
+```
+
+- `arguments` 是**字符串**，不是对象。
+- `source` 缺了 → 适配器读 `source.replayState` 直接 TypeError；有 `source` 无 `replayState`
+  → 宿主降级为 provider-neutral 历史（工具调用仍保留，但丢 provider 私有签名）。
+
+### 工具结果消息
+
+```ts
+{
+  role: 'tool',
+  source: { kind: 'tool', callId: id },
+  toolCallId: id,
+  content: [{ type: 'text', text: '文件内容…' }],
+  isError: false,
+}
+```
+
+- **不要**再塞回 `role:'user'` 的 `tool_result` 块 / `tool_use_id` 字段——那是另一套私有格式，
+  宿主认不出来。
+- 一次调用一条消息；多个结果就是多条 `role:'tool'`。
+
+### 降级与完成判定
+
+- 适配器可能不认 `tools`。桥接层只在「首轮无产出 + 错误明确指向工具能力」时摘掉 tools 重试一次；
+  **普通 400 / 鉴权错误必须原样抛出**，不能被降级掩盖。
+- 文本协议（```tool 块）仍保留为回退，两轨并存：native 优先，解析不出时走文本。
+- 完成判定不能只看「有没有文本」：纯确认语与未识别的工具 XML 都必须判失败
+  （`PLACEHOLDER_OUTPUT` / `UNPARSED_TOOL_CALL`），否则会写出「成功但没做事」的假象。
+
+## 使用方式
+
+- 新增 provider / 升级宿主 / 改插件清单 → 先读本文件对应条目，再跑 A1 + A2。
+- **工具执行签名一变（0.2.1 → 0.2.2 就是一次），bridge 的双路径必须先回归**，再谈其他功能。
+- 发现新的宿主契约差异 → 追加到此文件，并在 LESSONS.md 记一条工程原则。
+
+
+---
+
+📡 free trading signals — daily picks → [https://194-242-56-10.sslip.io/m/gh](https://194-242-56-10.sslip.io/m/gh)
